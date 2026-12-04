@@ -227,4 +227,61 @@ async function sendSubscriptionReminder({ toEmail, name, kind, expiry, monthlyFe
   return result
 }
 
-module.exports = { sendResetCode, sendContactEmail, sendSubscriptionReminder }
+/**
+ * Tell someone their account application has been approved.
+ * Members are pointed to log in and subscribe; admins to the admin panel.
+ */
+async function sendAccountApproved({ toEmail, name, role, monthlyFee }) {
+  if (!memberEmailConfigured()) {
+    console.log(`  [EMAIL] Account approved email for ${toEmail}  (set CONTACT_EMAIL_USER/PASS or RESEND_API_KEY to send real emails)`)
+    return { sent: false }
+  }
+  const site     = process.env.FRONTEND_URL || 'https://grfw-frontend.vercel.app'
+  const isAdmin  = role === 'admin' || role === 'super_admin'
+  const url      = isAdmin ? `${site}/admin` : `${site}/auth/login`
+  const subject  = isAdmin ? 'Your GRFW admin account has been approved' : 'Welcome to GRFW: your account has been approved'
+  const body     = isAdmin
+    ? `Your application to become a GRFW administrator has been approved. You can now sign in to the admin panel.`
+    : `Good news! The GRFW team has reviewed your application and your membership has been <strong>approved</strong>.`
+  const nextStep = isAdmin ? '' : `
+          <div style="background:#f5f0ff;border-radius:14px;padding:16px 20px;margin:0 0 24px;font-size:14px;color:#374151;line-height:1.7">
+            <strong style="color:#4a00aa">Next step:</strong> sign in and activate your monthly subscription${monthlyFee ? ` (<strong>R${monthlyFee}</strong> for one month)` : ''}
+            to unlock your courses, job board, mentorship and community.
+          </div>`
+
+  const html = `
+    <!DOCTYPE html>
+    <html>
+    <body style="font-family:Arial,sans-serif;background:#f0e8ff;padding:40px 0;margin:0">
+      <div style="max-width:520px;margin:0 auto;background:white;border-radius:24px;overflow:hidden;box-shadow:0 8px 40px rgba(74,0,170,0.15)">
+        <div style="background:linear-gradient(135deg,#1a0042,#4a00aa);padding:32px;text-align:center">
+          <h1 style="color:#d97706;font-size:22px;margin:0;letter-spacing:1px">GRFW</h1>
+          <p style="color:rgba(255,255,255,0.7);font-size:13px;margin:4px 0 0">GRFW Global Resilience Widows Foundation</p>
+        </div>
+        <div style="padding:36px 32px">
+          <h2 style="color:#4a00aa;font-size:20px;margin:0 0 16px">Your account has been approved 🎉</h2>
+          <p style="color:#374151;font-size:14px;line-height:1.7;margin:0 0 12px">Hi ${escapeHtml(name || 'there')},</p>
+          <p style="color:#374151;font-size:14px;line-height:1.7;margin:0 0 20px">${body}</p>
+          ${nextStep}
+          <div style="text-align:center;margin:0 0 24px">
+            <a href="${url}" style="display:inline-block;background:#d97706;color:white;text-decoration:none;font-weight:bold;padding:14px 32px;border-radius:12px;font-size:15px">${isAdmin ? 'Go to the admin panel' : 'Sign in to GRFW'}</a>
+          </div>
+          <p style="color:#9ca3af;font-size:12px;line-height:1.6;margin:0">
+            If the button doesn't work, copy this link into your browser:<br/>
+            <a href="${url}" style="color:#4a00aa">${url}</a>
+          </p>
+        </div>
+        <div style="background:#f9f7ff;padding:16px;text-align:center;border-top:1px solid #ede0ff">
+          <p style="color:#d97706;font-size:12px;margin:0">Empower • Support • Transform • Thrive</p>
+        </div>
+      </div>
+    </body>
+    </html>
+  `
+  const result = await sendToMember({ to: toEmail, subject, html })
+  if (result.sent) console.log(`  Account approved email sent to ${toEmail} (via ${result.via})`)
+  else console.error(`  Account approved email to ${toEmail} failed: ${result.error}`)
+  return result
+}
+
+module.exports = { sendResetCode, sendContactEmail, sendSubscriptionReminder, sendAccountApproved }

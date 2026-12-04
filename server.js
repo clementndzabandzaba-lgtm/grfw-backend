@@ -4,6 +4,7 @@ const cors    = require('cors')
 const helmet  = require('helmet')
 const morgan  = require('morgan')
 const path    = require('path')
+const { requireAuth, requireRole } = require('./src/middleware/auth')
 
 const app  = express()
 const PORT = process.env.PORT || 5000
@@ -132,7 +133,7 @@ app.post('/api/payments/initialize', async (req, res) => {
 
 // Donations — verify Paystack payment after popup callback
 app.post('/api/payments/verify', async (req, res) => {
-  const { reference, type } = req.body
+  const { reference } = req.body
   if (!reference) return res.status(400).json({ success: false, error: 'reference is required.' })
   try {
     const { verifyTransaction } = require('./src/utils/paystack')
@@ -140,9 +141,10 @@ app.post('/api/payments/verify', async (req, res) => {
     if (!result.status || result.data?.status !== 'success') {
       return res.status(402).json({ success: false, error: 'Payment not successful.' })
     }
-    if (type === 'donation') {
-      const amt = (result.data.amount / 100).toFixed(2)
-      console.log(`  Donation: ${result.data.currency} ${amt} from ${result.data.customer?.email}`)
+    // Saved only if Paystack itself says this payment is a donation (not trusting the request body).
+    const donationRepo = require('./src/repositories/donationRepo')
+    if (await donationRepo.recordFromTransaction(result.data).catch((err) => { console.error('Donation save failed:', err.message); return false })) {
+      console.log(`  Donation saved: ${result.data.currency} ${(result.data.amount / 100).toFixed(2)} (${reference})`)
     }
     res.json({ success: true, message: 'Payment verified.', data: { amount: result.data.amount / 100, currency: result.data.currency } })
   } catch (err) {
@@ -151,13 +153,34 @@ app.post('/api/payments/verify', async (req, res) => {
   }
 })
 
-// Paystack webhook (logs events — main verification done via /api/payments/verify)
-app.post('/api/payments/webhook', (req, res) => {
+// Paystack webhook — backup for donors who close the tab before returning to the site.
+// The webhook body is never trusted: the reference is re-checked with the Paystack API first.
+app.post('/api/payments/webhook', async (req, res) => {
   res.sendStatus(200)
   try {
-    const event = req.body
-    console.log(`  Paystack webhook: ${event.event || 'unknown'}`, event.data?.reference || '')
+    const event = req.body || {}
+    const reference = event.data?.reference
+    console.log(`  Paystack webhook: ${event.event || 'unknown'}`, reference || '')
+    if (event.event !== 'charge.success' || !reference) return
+    const { verifyTransaction } = require('./src/utils/paystack')
+    const donationRepo = require('./src/repositories/donationRepo')
+    const result = await verifyTransaction(reference)
+    if (result.status && await donationRepo.recordFromTransaction(result.data)) {
+      console.log(`  Donation saved from webhook: ${result.data.currency} ${(result.data.amount / 100).toFixed(2)} (${reference})`)
+    }
   } catch (err) { console.error('Webhook error:', err.message) }
+})
+
+// Donations list — admins only
+app.get('/api/payments/donations', requireAuth, requireRole('admin', 'super_admin'), async (_req, res) => {
+  try {
+    const donations = await require('./src/repositories/donationRepo').list()
+    const total = donations.reduce((sum, d) => sum + d.amount, 0)
+    res.json({ success: true, data: { donations, total, count: donations.length } })
+  } catch (err) {
+    console.error('Donations list error:', err.message)
+    res.status(500).json({ success: false, error: 'Could not load donations.' })
+  }
 })
 
 // Records

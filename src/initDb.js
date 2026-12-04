@@ -122,6 +122,19 @@ async function initDb() {
   `)
   console.log(`[${ts()}] [initDb] 'subscription_reminders' table ready`)
 
+  // ── Donations confirmed by Paystack ───────────────────────────────────────
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS donations (
+      reference     TEXT PRIMARY KEY,
+      amount        NUMERIC(12,2) NOT NULL,
+      currency      TEXT NOT NULL DEFAULT 'ZAR',
+      "donorName"   TEXT,
+      "donorEmail"  TEXT,
+      "paidAt"      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `)
+  console.log(`[${ts()}] [initDb] 'donations' table ready`)
+
   console.log(`[${ts()}] [initDb] All database tables ready ✓`)
 }
 

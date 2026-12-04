@@ -4,7 +4,7 @@ const jwt      = require('jsonwebtoken')
 const { v4: uuidv4 } = require('uuid')
 const { requireAuth, JWT_SECRET } = require('../middleware/auth')
 const { logAction }    = require('../utils/auditLog')
-const { sendResetCode } = require('../utils/email')
+const { sendResetCode, sendAccountApproved } = require('../utils/email')
 const { verifyTransaction } = require('../utils/paystack')
 const userRepo = require('../repositories/userRepo')
 const pool     = require('../db')
@@ -73,6 +73,17 @@ const CATEGORY_LABELS = {
 
 function registrationFee(category) { return REGISTRATION_FEES[category] || REGISTRATION_FEES.established }
 function subscriptionFee(category) { return SUBSCRIPTION_FEES[category] || SUBSCRIPTION_FEES.established }
+
+// Emails the account owner that their application was approved. Fire-and-forget: a mail
+// problem must never undo or block the approval itself.
+function notifyApproved(u) {
+  sendAccountApproved({
+    toEmail:    u.email,
+    name:       u.name,
+    role:       u.role,
+    monthlyFee: u.role === 'member' ? subscriptionFee(u.widowhoodCategory) : null,
+  }).catch((err) => console.error(`  Approval email to ${u.email} failed: ${err.message}`))
+}
 
 // Guards against reusing a cheaper or someone else's Paystack payment to unlock access.
 function paymentMismatch(tx, { type, userId, amount }) {
@@ -239,7 +250,8 @@ router.patch('/approve/:id', requireAuth, async (req, res) => {
     return res.status(500).json({ success: false, error: 'Approval could not be saved to database. Please try again.' })
   }
   logAction({ actorName: caller.name, actorId: caller.id, actorRole: caller.role, action: target.role === 'admin' ? 'APPROVED_ADMIN' : 'APPROVED_MEMBER', target: `${target.name} (${target.email})`, risk: target.role === 'admin' ? 'high' : 'low' })
-  res.json({ success: true, message: `${target.name}'s account has been approved.`, data: safeUser(target) })
+  notifyApproved(target)
+  res.json({ success: true, message: `${target.name}'s account has been approved. They have been notified by email.`, data: safeUser(target) })
 })
 
 // PATCH /api/auth/reject/:id
@@ -278,8 +290,10 @@ router.patch('/members/:id/status', requireAuth, async (req, res) => {
   if (!target) return res.status(404).json({ success: false, error: 'Member not found.' })
   if (target.role !== 'member') return res.status(403).json({ success: false, error: 'Admins can only suspend member accounts.' })
   if (status === 'active' && target.role === 'member' && !target.registrationFeePaid) return res.status(400).json({ success: false, error: 'This member has not paid the R300 registration fee, so the account cannot be activated.' })
+  const wasPending = String(target.status || '').startsWith('pending')
   target.status = status
   await userRepo.update(target).catch((err) => console.error('DB update failed:', err.message))
+  if (status === 'active' && wasPending) notifyApproved(target)
   logAction({ actorName: caller.name, actorId: caller.id, actorRole: caller.role, action: status === 'suspended' ? 'SUSPENDED_MEMBER' : 'REACTIVATED_MEMBER', target: `${target.name} (${target.email})`, risk: 'medium' })
   res.json({ success: true, message: `${target.name} has been ${status === 'suspended' ? 'suspended' : 'reactivated'}.`, data: safeUser(target) })
 })
@@ -334,9 +348,12 @@ router.patch('/admin/users/:id/status', requireAuth, async (req, res) => {
   if (!target) return res.status(404).json({ success: false, error: 'User not found.' })
   if (target.id === caller.id) return res.status(400).json({ success: false, error: 'You cannot suspend your own account.' })
   if (target.role === 'super_admin') return res.status(403).json({ success: false, error: 'Cannot modify a super admin account.' })
+  if (status === 'active' && target.status === 'pending_superadmin' && caller.role !== 'super_admin') return res.status(403).json({ success: false, error: 'Only the super admin can approve admin applications.' })
   if (status === 'active' && target.role === 'member' && !target.registrationFeePaid) return res.status(400).json({ success: false, error: 'This member has not paid the R300 registration fee, so the account cannot be activated.' })
+  const wasPending = String(target.status || '').startsWith('pending')
   target.status = status
   await userRepo.update(target).catch((err) => console.error('DB update failed:', err.message))
+  if (status === 'active' && wasPending) notifyApproved(target)
   logAction({ actorName: caller.name, actorId: caller.id, actorRole: caller.role, action: status === 'suspended' ? 'SUSPENDED_USER' : 'REACTIVATED_USER', target: `${target.name} (${target.email})`, risk: 'medium' })
   res.json({ success: true, message: `${target.name} ${status === 'suspended' ? 'suspended' : 'reactivated'}.`, data: safeUser(target) })
 })
@@ -557,4 +574,4 @@ router.post('/reset-password', async (req, res) => {
   res.json({ success: true, message: 'Password updated successfully. You can now sign in with your new password.' })
 })
 
-module.exports = { router, users, init, subscriptionFee }
+module.exports = { router, users, init, subscriptionFee, notifyApproved }

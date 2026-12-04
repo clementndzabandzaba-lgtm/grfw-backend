@@ -1,7 +1,7 @@
 const router = require('express').Router()
 const { requireAuth, requireRole } = require('../middleware/auth')
 const { auditLog, logAction } = require('../utils/auditLog')
-const { users } = require('./auth')
+const { users, notifyApproved } = require('./auth')
 const userRepo = require('../repositories/userRepo')
 const { skills }       = require('./skills')
 const { jobs }          = require('./jobs')
@@ -78,8 +78,10 @@ router.patch('/users/:id/status', (req, res) => {
   }
   if (status === 'active' && target.role === 'member' && !target.registrationFeePaid) return res.status(400).json({ success: false, error: 'This member has not paid the R300 registration fee, so the account cannot be activated.' })
 
+  const wasPending = String(target.status || '').startsWith('pending')
   target.status = status
   userRepo.update(target)
+  if (status === 'active' && wasPending) notifyApproved(target)
 
   logAction({
     actorName: req.user.name, actorId: req.user.id, actorRole: req.user.role,
