@@ -55,7 +55,7 @@ async function sendToMember({ to, subject, html }) {
  */
 async function sendResetCode(toEmail, code, name = 'there') {
   if (!memberEmailConfigured()) {
-    console.log(`  [EMAIL] Code for ${toEmail}: ${code}  (set CONTACT_EMAIL_USER/PASS or RESEND_API_KEY to send real emails)`)
+    console.log(`  [EMAIL] Password reset email for ${toEmail} not sent (set CONTACT_EMAIL_USER/PASS or RESEND_API_KEY to send real emails)`)
     return { sent: false }
   }
 

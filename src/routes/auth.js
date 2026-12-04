@@ -543,39 +543,52 @@ router.post('/paystack/verify-registration', async (req, res) => {
 
 // ── Password Reset ────────────────────────────────────────────────────────────
 
+// Reset codes live only in memory. Security rules:
+//  • the code is ONLY ever sent by email: never returned in a response, never logged;
+//  • the response is identical whether or not the email has an account (no account discovery);
+//  • a code allows at most MAX_RESET_ATTEMPTS wrong guesses, then it is destroyed.
+const crypto = require('crypto')
 const resetCodes = []
+const RESET_CODE_TTL_MS  = 90 * 1000
+const MAX_RESET_ATTEMPTS = 5
+const RESET_SENT_MESSAGE = 'If an account exists for that email, a 6-digit reset code has been sent to it. The code expires in 90 seconds.'
+const findResetEntry = (email) => resetCodes.find((r) => r.email === normEmail(email))
+const dropResetEntry = (entry) => { const i = resetCodes.indexOf(entry); if (i !== -1) resetCodes.splice(i, 1) }
 
 router.post('/forgot-password', async (req, res) => {
   const { email } = req.body
   if (!email) return res.status(400).json({ success: false, error: 'Email is required.' })
   const user = users.find((u) => normEmail(u.email) === normEmail(email))
-  if (!user) return res.status(404).json({ success: false, error: 'No account found with that email address. Please check and try again.' })
+  if (!user) return res.json({ success: true, message: RESET_SENT_MESSAGE })
 
-  const existing = resetCodes.findIndex((r) => r.email === email.toLowerCase())
-  if (existing !== -1) resetCodes.splice(existing, 1)
+  const previous = findResetEntry(email)
+  if (previous) dropResetEntry(previous)
 
-  const code      = String(Math.floor(100000 + Math.random() * 900000))
-  const expiresAt = Date.now() + 90 * 1000
-  resetCodes.push({ email: email.toLowerCase(), code, expiresAt })
+  const code = String(crypto.randomInt(100000, 1000000))
+  resetCodes.push({ email: normEmail(email), code, expiresAt: Date.now() + RESET_CODE_TTL_MS, attempts: 0 })
 
-  console.log(`\n  PASSWORD RESET CODE for ${email}: ${code}`)
-  const emailResult = await sendResetCode(email, code, user.name)
+  const emailResult = await sendResetCode(user.email, code, user.name)
+  if (!emailResult.sent) console.error(`  Password reset email could not be sent to ${user.email}${emailResult.error ? `: ${emailResult.error}` : ' (email is not configured)'}`)
 
-  res.json({
-    success: true,
-    message: emailResult.sent ? `A 6-digit reset code has been sent to ${email}.` : 'Code generated. Check server console — email not configured yet.',
-    _devCode: !emailResult.sent ? code : undefined,
-  })
+  res.json({ success: true, message: RESET_SENT_MESSAGE })
 })
 
 router.post('/verify-reset-code', (req, res) => {
   const { email, code } = req.body
   if (!email || !code) return res.status(400).json({ success: false, error: 'Email and code are required.' })
-  const entry = resetCodes.find((r) => r.email === email.toLowerCase() && r.code === code)
-  if (!entry) return res.status(400).json({ success: false, error: 'Invalid reset code.' })
+  const entry = findResetEntry(email)
+  if (!entry) return res.status(400).json({ success: false, error: 'Invalid or expired code. Please request a new one.', code: 'EXPIRED' })
   if (Date.now() > entry.expiresAt) {
-    resetCodes.splice(resetCodes.indexOf(entry), 1)
+    dropResetEntry(entry)
     return res.status(400).json({ success: false, error: 'Code expired. Request a new one.', code: 'EXPIRED' })
+  }
+  if (entry.code !== String(code).trim()) {
+    entry.attempts += 1
+    if (entry.attempts >= MAX_RESET_ATTEMPTS) {
+      dropResetEntry(entry)
+      return res.status(400).json({ success: false, error: 'Too many incorrect attempts. Please request a new code.', code: 'EXPIRED' })
+    }
+    return res.status(400).json({ success: false, error: `Invalid reset code. ${MAX_RESET_ATTEMPTS - entry.attempts} attempt(s) left.` })
   }
   entry.verified = true
   res.json({ success: true, message: 'Code verified. You may now set a new password.' })
@@ -585,10 +598,10 @@ router.post('/reset-password', async (req, res) => {
   const { email, code, newPassword } = req.body
   if (!email || !code || !newPassword) return res.status(400).json({ success: false, error: 'Email, code, and new password are required.' })
   if (newPassword.length < 8) return res.status(400).json({ success: false, error: 'Password must be at least 8 characters.' })
-  const entry = resetCodes.find((r) => r.email === email.toLowerCase() && r.code === code && r.verified)
-  if (!entry) return res.status(400).json({ success: false, error: 'Invalid or unverified reset code. Please start over.' })
+  const entry = findResetEntry(email)
+  if (!entry || !entry.verified || entry.code !== String(code).trim()) return res.status(400).json({ success: false, error: 'Invalid or unverified reset code. Please start over.' })
   if (Date.now() > entry.expiresAt + 60000) {
-    resetCodes.splice(resetCodes.indexOf(entry), 1)
+    dropResetEntry(entry)
     return res.status(400).json({ success: false, error: 'Session expired. Please request a new reset code.', code: 'EXPIRED' })
   }
   const user = users.find((u) => normEmail(u.email) === normEmail(email))
@@ -596,7 +609,7 @@ router.post('/reset-password', async (req, res) => {
   user.password  = await bcrypt.hash(newPassword, 12)
   user.updatedAt = new Date().toISOString()
   await userRepo.update(user).catch((err) => console.error('DB update failed:', err.message))
-  resetCodes.splice(resetCodes.indexOf(entry), 1)
+  dropResetEntry(entry)
   res.json({ success: true, message: 'Password updated successfully. You can now sign in with your new password.' })
 })
 
