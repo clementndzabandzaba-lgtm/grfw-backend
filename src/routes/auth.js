@@ -25,7 +25,7 @@ async function seedSuperAdmin() {
   const password = process.env.SUPER_ADMIN_PASSWORD || 'ChangeMe@2026!'
   const name     = process.env.SUPER_ADMIN_NAME     || 'GRFW Super Admin'
 
-  const existing = users.find((u) => u.email.toLowerCase() === email.toLowerCase())
+  const existing = users.find((u) => normEmail(u.email) === normEmail(email))
   if (!existing) {
     const superAdmin = {
       id: 'sa-001', name, email,
@@ -73,6 +73,15 @@ const CATEGORY_LABELS = {
 
 function registrationFee(category) { return REGISTRATION_FEES[category] || REGISTRATION_FEES.established }
 function subscriptionFee(category) { return SUBSCRIPTION_FEES[category] || SUBSCRIPTION_FEES.established }
+
+// ── One account per email address ───────────────────────────────────────────
+// Emails are compared trimmed and case-insensitively. The check and the push into `users` must
+// happen with no `await` in between, so two simultaneous sign-ups can't both pass the check;
+// the unique index on lower(email) (initDb.js) is the database-level backstop.
+const normEmail  = (e) => String(e || '').trim().toLowerCase()
+const emailTaken = (e) => users.some((u) => normEmail(u.email) === normEmail(e))
+const looksLikeEmail = (e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normEmail(e))
+const isUniqueViolation = (err) => err && err.code === '23505'
 
 // Emails the account owner that their application was approved. Fire-and-forget: a mail
 // problem must never undo or block the approval itself.
@@ -129,7 +138,7 @@ router.post('/login', async (req, res) => {
   const { email, password } = req.body
   if (!email || !password) return res.status(400).json({ success: false, error: 'Email and password are required.' })
 
-  const user = users.find((u) => u.email.toLowerCase() === email.toLowerCase())
+  const user = users.find((u) => normEmail(u.email) === normEmail(email))
   if (!user) return res.status(401).json({ success: false, error: 'Invalid email or password.' })
 
   const passwordMatch = await bcrypt.compare(password, user.password)
@@ -158,9 +167,13 @@ router.post('/register', async (req, res) => {
   const { name, email, password, country, role, avatar, profile, widowhoodCategory } = req.body
   if (!name || !email || !password) return res.status(400).json({ success: false, error: 'Name, email, and password are required.' })
   if (password.length < 8) return res.status(400).json({ success: false, error: 'Password must be at least 8 characters.' })
-  if (users.find((u) => u.email.toLowerCase() === email.toLowerCase())) {
-    return res.status(409).json({ success: false, error: 'An account with this email already exists.' })
-  }
+  if (!looksLikeEmail(email)) return res.status(400).json({ success: false, error: 'Please enter a valid email address.' })
+  const DUPLICATE = 'An account with this email already exists. Please sign in instead, or use "Forgot password" if you can\'t remember your password.'
+  if (emailTaken(email)) return res.status(409).json({ success: false, error: DUPLICATE })
+
+  const hashedPassword = await bcrypt.hash(password, 12)
+  // Re-check after the await: another sign-up with this email may have finished meanwhile.
+  if (emailTaken(email)) return res.status(409).json({ success: false, error: DUPLICATE })
 
   const requestedRole = role === 'admin' ? 'admin' : 'member'
   const validCategory = ['new_to_widowhood', 'mid_widowhood', 'established'].includes(widowhoodCategory)
@@ -170,8 +183,8 @@ router.post('/register', async (req, res) => {
   const status = requestedRole === 'admin' ? 'pending_superadmin' : 'pending_payment'
 
   const newUser = {
-    id: uuidv4(), name: name.trim(), email: email.toLowerCase().trim(),
-    role: requestedRole, password: await bcrypt.hash(password, 12),
+    id: uuidv4(), name: name.trim(), email: normEmail(email),
+    role: requestedRole, password: hashedPassword,
     country: country || 'Unknown', isVerified: false, status,
     avatar: avatar || null, profile: profile || {},
     isSubscribed: false, subscriptionPlan: null, subscriptionExpiry: null,
@@ -183,9 +196,10 @@ router.post('/register', async (req, res) => {
   try {
     await userRepo.insert(newUser)
   } catch (err) {
-    console.error('DB insert failed during register:', err.message, err.stack)
     // Remove from in-memory so state doesn't diverge from DB
     users.splice(users.indexOf(newUser), 1)
+    if (isUniqueViolation(err)) return res.status(409).json({ success: false, error: DUPLICATE })
+    console.error('DB insert failed during register:', err.message, err.stack)
     return res.status(500).json({ success: false, error: 'Account could not be created. Please try again.' })
   }
 
@@ -306,15 +320,19 @@ router.post('/admin/add-user', requireAuth, async (req, res) => {
   if (!name || !email || !password) return res.status(400).json({ success: false, error: 'Name, email, and password are required.' })
   if (password.length < 8) return res.status(400).json({ success: false, error: 'Password must be at least 8 characters.' })
   const requestedRole = ['member', 'admin'].includes(role) ? role : 'member'
-  if (users.find((u) => u.email.toLowerCase() === email.toLowerCase())) return res.status(409).json({ success: false, error: 'An account with that email already exists.' })
+  if (!looksLikeEmail(email)) return res.status(400).json({ success: false, error: 'Please enter a valid email address.' })
+  const DUPLICATE = 'An account with that email already exists.'
+  if (emailTaken(email)) return res.status(409).json({ success: false, error: DUPLICATE })
+  const hashedPassword = await bcrypt.hash(password, 12)
+  if (emailTaken(email)) return res.status(409).json({ success: false, error: DUPLICATE })
 
   const validCategory = ['new_to_widowhood', 'mid_widowhood', 'established'].includes(widowhoodCategory) ? widowhoodCategory : 'established'
   // No free accounts: members added by an admin still pay the R300 registration fee when they first log in.
   const status = requestedRole === 'admin' ? 'pending_admin' : 'pending_payment'
 
   const newUser = {
-    id: uuidv4(), name: name.trim(), email: email.toLowerCase().trim(),
-    role: requestedRole, password: await bcrypt.hash(password, 12),
+    id: uuidv4(), name: name.trim(), email: normEmail(email),
+    role: requestedRole, password: hashedPassword,
     country: req.body.country || '', isVerified: true, status,
     avatar: null, profile: {},
     isSubscribed: false, subscriptionPlan: null, subscriptionExpiry: null,
@@ -326,8 +344,9 @@ router.post('/admin/add-user', requireAuth, async (req, res) => {
   try {
     await userRepo.insert(newUser)
   } catch (err) {
-    console.error('DB insert failed during admin/add-user:', err.message, err.stack)
     users.splice(users.indexOf(newUser), 1)
+    if (isUniqueViolation(err)) return res.status(409).json({ success: false, error: DUPLICATE })
+    console.error('DB insert failed during admin/add-user:', err.message, err.stack)
     return res.status(500).json({ success: false, error: 'Account could not be saved to database. Please try again.' })
   }
   logAction({ actorName: caller.name, actorId: caller.id, actorRole: caller.role, action: `CREATED_${requestedRole.toUpperCase()}`, target: `${newUser.name} (${newUser.email}) — status: ${status}`, risk: requestedRole === 'admin' ? 'high' : 'low' })
@@ -367,9 +386,16 @@ router.delete('/admin/users/:id', requireAuth, async (req, res) => {
   const target = users[idx]
   if (target.id === caller.id) return res.status(400).json({ success: false, error: 'You cannot delete your own account.' })
   if (target.role === 'super_admin') return res.status(403).json({ success: false, error: 'Cannot delete a super admin account.' })
-  users.splice(idx, 1)
-  await userRepo.remove(target.id).catch((err) => console.error('DB remove failed:', err.message))
-  logAction({ actorName: caller.name, actorId: caller.id, actorRole: caller.role, action: 'DELETED_USER', target: `${target.name} (${target.email})`, risk: 'high' })
+  // Delete from the database first, so a failed delete can't make the account reappear after a restart.
+  try {
+    await userRepo.remove(target.id)
+  } catch (err) {
+    console.error('DB remove failed:', err.message)
+    return res.status(500).json({ success: false, error: 'The account could not be deleted. Please try again.' })
+  }
+  const at = users.indexOf(target)
+  if (at !== -1) users.splice(at, 1)
+  logAction({ actorName: caller.name, actorId: caller.id, actorRole: caller.role, action: 'DELETED_USER', target: `${target.name} (${target.email}) — status: ${target.status}`, risk: 'high' })
   res.json({ success: true, message: `${target.name}'s account has been deleted.` })
 })
 
@@ -522,7 +548,7 @@ const resetCodes = []
 router.post('/forgot-password', async (req, res) => {
   const { email } = req.body
   if (!email) return res.status(400).json({ success: false, error: 'Email is required.' })
-  const user = users.find((u) => u.email.toLowerCase() === email.toLowerCase())
+  const user = users.find((u) => normEmail(u.email) === normEmail(email))
   if (!user) return res.status(404).json({ success: false, error: 'No account found with that email address. Please check and try again.' })
 
   const existing = resetCodes.findIndex((r) => r.email === email.toLowerCase())
@@ -565,7 +591,7 @@ router.post('/reset-password', async (req, res) => {
     resetCodes.splice(resetCodes.indexOf(entry), 1)
     return res.status(400).json({ success: false, error: 'Session expired. Please request a new reset code.', code: 'EXPIRED' })
   }
-  const user = users.find((u) => u.email.toLowerCase() === email.toLowerCase())
+  const user = users.find((u) => normEmail(u.email) === normEmail(email))
   if (!user) return res.status(404).json({ success: false, error: 'User not found.' })
   user.password  = await bcrypt.hash(newPassword, 12)
   user.updatedAt = new Date().toISOString()

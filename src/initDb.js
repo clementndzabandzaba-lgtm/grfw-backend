@@ -97,6 +97,19 @@ async function initDb() {
     }
   }
 
+  // ── One account per email (database-level backstop) ───────────────────────
+  // Skipped (with a warning) if old duplicate accounts already exist, so startup never fails;
+  // remove the duplicates in the admin panel and it is created on the next restart.
+  const { rows: dupes } = await pool.query(
+    `SELECT lower(trim(email)) AS email, COUNT(*)::int AS n FROM users GROUP BY lower(trim(email)) HAVING COUNT(*) > 1`
+  )
+  if (dupes.length) {
+    console.warn(`[${ts()}] [initDb] WARNING: ${dupes.length} email(s) are used by more than one account: ${dupes.map((d) => d.email).join(', ')}. Delete the extra accounts so the unique-email rule can be enforced in the database.`)
+  } else {
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users (lower(trim(email)))`)
+    console.log(`[${ts()}] [initDb] unique email index ready`)
+  }
+
   // ── Paystack references already used to unlock access ─────────────────────
   // Persisted so a payment can't be replayed after a server restart.
   await pool.query(`
