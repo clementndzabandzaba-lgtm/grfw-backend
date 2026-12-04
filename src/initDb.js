@@ -97,6 +97,18 @@ async function initDb() {
     }
   }
 
+  // ── Paystack references already used to unlock access ─────────────────────
+  // Persisted so a payment can't be replayed after a server restart.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS used_payment_refs (
+      reference  TEXT PRIMARY KEY,
+      "userId"   TEXT NOT NULL,
+      type       TEXT NOT NULL,
+      "usedAt"   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `)
+  console.log(`[${ts()}] [initDb] 'used_payment_refs' table ready`)
+
   console.log(`[${ts()}] [initDb] All database tables ready ✓`)
 }
 

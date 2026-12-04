@@ -7,6 +7,7 @@ const { logAction }    = require('../utils/auditLog')
 const { sendResetCode } = require('../utils/email')
 const { verifyTransaction } = require('../utils/paystack')
 const userRepo = require('../repositories/userRepo')
+const pool     = require('../db')
 
 // Shared in-memory user store — write-through cache backed by PostgreSQL.
 // superadmin.js imports this same array reference.
@@ -52,17 +53,17 @@ async function seedSuperAdmin() {
 }
 
 // ── Widowhood fee tables (ZAR, charged via Paystack) ─────────────────────────
-// Registration is a flat R50 for everyone; the monthly subscription depends on the category.
+// Registration is a flat R300 for everyone; the monthly subscription depends on the category.
 // Keep these in sync with PLANS in frontend/src/lib/org.ts.
 const REGISTRATION_FEES = {
-  new_to_widowhood: 50,
-  mid_widowhood:    50,
-  established:      50,
+  new_to_widowhood: 300,
+  mid_widowhood:    300,
+  established:      300,
 }
 const SUBSCRIPTION_FEES = {
-  new_to_widowhood: 30,
-  mid_widowhood:    60,
-  established:      99,
+  new_to_widowhood: 100,
+  mid_widowhood:    150,
+  established:      200,
 }
 const CATEGORY_LABELS = {
   new_to_widowhood: 'New to Widowhood (0–12 months)',
@@ -74,15 +75,22 @@ function registrationFee(category) { return REGISTRATION_FEES[category] || REGIS
 function subscriptionFee(category) { return SUBSCRIPTION_FEES[category] || SUBSCRIPTION_FEES.established }
 
 // Guards against reusing a cheaper or someone else's Paystack payment to unlock access.
-// (In-memory: resets on restart; the metadata/amount checks below still apply.)
-const usedReferences = new Set()
 function paymentMismatch(tx, { type, userId, amount }) {
-  if (usedReferences.has(tx.reference))             return 'This payment has already been used.'
   if (tx.currency !== 'ZAR')                        return 'Unexpected payment currency.'
   if (tx.amount < Math.round(amount * 100))         return 'Payment amount does not match the fee.'
   if (tx.metadata?.type !== type)                   return 'Payment type does not match.'
   if (String(tx.metadata?.userId || '') !== String(userId)) return 'Payment does not belong to this account.'
   return null
+}
+
+// Atomically marks a Paystack reference as used. Returns false if it was already used,
+// so the same payment can never unlock access twice (survives restarts; safe against double-clicks).
+async function claimReference(reference, userId, type) {
+  const { rowCount } = await pool.query(
+    `INSERT INTO used_payment_refs (reference, "userId", type) VALUES ($1, $2, $3) ON CONFLICT (reference) DO NOTHING`,
+    [reference, String(userId), type]
+  )
+  return rowCount === 1
 }
 
 const FRONTEND_URL = () => process.env.FRONTEND_URL || 'https://grfw-frontend.vercel.app'
@@ -269,7 +277,7 @@ router.patch('/members/:id/status', requireAuth, async (req, res) => {
   const target = users.find((u) => u.id === req.params.id)
   if (!target) return res.status(404).json({ success: false, error: 'Member not found.' })
   if (target.role !== 'member') return res.status(403).json({ success: false, error: 'Admins can only suspend member accounts.' })
-  if (status === 'active' && target.role === 'member' && !target.registrationFeePaid) return res.status(400).json({ success: false, error: 'This member has not paid the R50 registration fee, so the account cannot be activated.' })
+  if (status === 'active' && target.role === 'member' && !target.registrationFeePaid) return res.status(400).json({ success: false, error: 'This member has not paid the R300 registration fee, so the account cannot be activated.' })
   target.status = status
   await userRepo.update(target).catch((err) => console.error('DB update failed:', err.message))
   logAction({ actorName: caller.name, actorId: caller.id, actorRole: caller.role, action: status === 'suspended' ? 'SUSPENDED_MEMBER' : 'REACTIVATED_MEMBER', target: `${target.name} (${target.email})`, risk: 'medium' })
@@ -287,7 +295,7 @@ router.post('/admin/add-user', requireAuth, async (req, res) => {
   if (users.find((u) => u.email.toLowerCase() === email.toLowerCase())) return res.status(409).json({ success: false, error: 'An account with that email already exists.' })
 
   const validCategory = ['new_to_widowhood', 'mid_widowhood', 'established'].includes(widowhoodCategory) ? widowhoodCategory : 'established'
-  // No free accounts: members added by an admin still pay the R50 registration fee when they first log in.
+  // No free accounts: members added by an admin still pay the R300 registration fee when they first log in.
   const status = requestedRole === 'admin' ? 'pending_admin' : 'pending_payment'
 
   const newUser = {
@@ -311,7 +319,7 @@ router.post('/admin/add-user', requireAuth, async (req, res) => {
   logAction({ actorName: caller.name, actorId: caller.id, actorRole: caller.role, action: `CREATED_${requestedRole.toUpperCase()}`, target: `${newUser.name} (${newUser.email}) — status: ${status}`, risk: requestedRole === 'admin' ? 'high' : 'low' })
   res.status(201).json({
     success: true,
-    message: requestedRole === 'admin' ? `Admin account created. Approve it from the Approvals page before ${name} can log in.` : `Member account created. ${name} must pay the R50 registration fee on first login, then be approved and subscribe.`,
+    message: requestedRole === 'admin' ? `Admin account created. Approve it from the Approvals page before ${name} can log in.` : `Member account created. ${name} must pay the R300 registration fee on first login, then be approved and subscribe.`,
     data: safeUser(newUser),
   })
 })
@@ -326,7 +334,7 @@ router.patch('/admin/users/:id/status', requireAuth, async (req, res) => {
   if (!target) return res.status(404).json({ success: false, error: 'User not found.' })
   if (target.id === caller.id) return res.status(400).json({ success: false, error: 'You cannot suspend your own account.' })
   if (target.role === 'super_admin') return res.status(403).json({ success: false, error: 'Cannot modify a super admin account.' })
-  if (status === 'active' && target.role === 'member' && !target.registrationFeePaid) return res.status(400).json({ success: false, error: 'This member has not paid the R50 registration fee, so the account cannot be activated.' })
+  if (status === 'active' && target.role === 'member' && !target.registrationFeePaid) return res.status(400).json({ success: false, error: 'This member has not paid the R300 registration fee, so the account cannot be activated.' })
   target.status = status
   await userRepo.update(target).catch((err) => console.error('DB update failed:', err.message))
   logAction({ actorName: caller.name, actorId: caller.id, actorRole: caller.role, action: status === 'suspended' ? 'SUSPENDED_USER' : 'REACTIVATED_USER', target: `${target.name} (${target.email})`, risk: 'medium' })
@@ -425,7 +433,9 @@ router.post('/paystack/verify-subscription', requireAuth, async (req, res) => {
     }
     const problem = paymentMismatch(result.data, { type: 'sub', userId: user.id, amount: subscriptionFee(user.widowhoodCategory) })
     if (problem) return res.status(400).json({ success: false, error: problem })
-    usedReferences.add(reference)
+    if (!(await claimReference(result.data.reference, user.id, 'sub'))) {
+      return res.status(400).json({ success: false, error: 'This payment has already been used.' })
+    }
     // Renewing early extends from the current expiry, so paid days are never lost
     const current = user.subscriptionExpiry ? new Date(user.subscriptionExpiry) : null
     const expiry  = current && current > new Date() ? current : new Date()
@@ -472,7 +482,9 @@ router.post('/paystack/verify-registration', async (req, res) => {
     }
     const problem = paymentMismatch(result.data, { type: 'registration', userId: user.id, amount: registrationFee(user.widowhoodCategory) })
     if (problem) return res.status(400).json({ success: false, error: problem })
-    usedReferences.add(reference)
+    if (!(await claimReference(result.data.reference, user.id, 'registration'))) {
+      return res.status(400).json({ success: false, error: 'This payment has already been used.' })
+    }
     user.status              = 'pending_admin'
     user.registrationFeePaid = true
     user.isVerified          = true
