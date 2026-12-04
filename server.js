@@ -242,6 +242,7 @@ async function start() {
 
     dbReady = true
     console.log(`[${ts()}] [server] All data loaded from PostgreSQL ✓`)
+    require('./src/jobs/subscriptionReminders').start()
     console.log(`[${ts()}] [server] Super Admin: ${process.env.SUPER_ADMIN_EMAIL || 'superadmin@grfw.org'}\n`)
   } catch (err) {
     console.error(`[${ts()}] [server] FATAL: database initialisation failed — ${err.message}`)

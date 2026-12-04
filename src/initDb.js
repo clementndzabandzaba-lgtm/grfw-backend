@@ -109,6 +109,19 @@ async function initDb() {
   `)
   console.log(`[${ts()}] [initDb] 'used_payment_refs' table ready`)
 
+  // ── Subscription reminder emails already sent ─────────────────────────────
+  // One row per (member, expiry date, reminder kind) so nobody gets the same email twice.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS subscription_reminders (
+      "userId"  TEXT NOT NULL,
+      expiry    TEXT NOT NULL,
+      kind      TEXT NOT NULL,
+      "sentAt"  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY ("userId", expiry, kind)
+    )
+  `)
+  console.log(`[${ts()}] [initDb] 'subscription_reminders' table ready`)
+
   console.log(`[${ts()}] [initDb] All database tables ready ✓`)
 }
 

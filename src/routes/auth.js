@@ -557,4 +557,4 @@ router.post('/reset-password', async (req, res) => {
   res.json({ success: true, message: 'Password updated successfully. You can now sign in with your new password.' })
 })
 
-module.exports = { router, users, init }
+module.exports = { router, users, init, subscriptionFee }

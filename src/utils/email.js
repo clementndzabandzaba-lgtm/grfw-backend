@@ -10,14 +10,52 @@ function getClient() {
   return resend
 }
 
+// ── Emails to members (reset codes, subscription reminders) ─────────────────
+// Preferred order:
+//   1. Resend with a verified domain (RESEND_API_KEY + EMAIL_FROM)  — best deliverability
+//   2. The foundation's Gmail account (CONTACT_EMAIL_USER + CONTACT_EMAIL_PASS app password)
+//   3. Resend test sender — only reaches the Resend account owner
+let gmail = null
+function getGmail() {
+  if (gmail) return gmail
+  if (!process.env.CONTACT_EMAIL_USER || !process.env.CONTACT_EMAIL_PASS) return null
+  gmail = nodemailer.createTransport({
+    service: 'gmail',
+    auth: { user: process.env.CONTACT_EMAIL_USER, pass: process.env.CONTACT_EMAIL_PASS },
+  })
+  return gmail
+}
+
+const memberEmailConfigured = () => !!(getGmail() || getClient())
+
+async function sendToMember({ to, subject, html }) {
+  try {
+    const client = getClient()
+    if (client && process.env.EMAIL_FROM) {
+      const { error } = await client.emails.send({ from: process.env.EMAIL_FROM, to, subject, html })
+      return error ? { sent: false, error: error.message } : { sent: true, via: 'resend' }
+    }
+    const transport = getGmail()
+    if (transport) {
+      await transport.sendMail({ from: `"GRFW Portal" <${process.env.CONTACT_EMAIL_USER}>`, to, subject, html })
+      return { sent: true, via: 'gmail' }
+    }
+    if (client) {
+      const { error } = await client.emails.send({ from: 'GRFW Portal <onboarding@resend.dev>', to, subject, html })
+      return error ? { sent: false, error: error.message } : { sent: true, via: 'resend-test' }
+    }
+    return { sent: false }
+  } catch (err) {
+    return { sent: false, error: err.message }
+  }
+}
+
 /**
  * Send the password reset OTP to the user's email.
  */
 async function sendResetCode(toEmail, code, name = 'there') {
-  const client = getClient()
-
-  if (!client) {
-    console.log(`  [EMAIL] Code for ${toEmail}: ${code}  (add RESEND_API_KEY to .env to send real emails)`)
+  if (!memberEmailConfigured()) {
+    console.log(`  [EMAIL] Code for ${toEmail}: ${code}  (set CONTACT_EMAIL_USER/PASS or RESEND_API_KEY to send real emails)`)
     return { sent: false }
   }
 
@@ -51,25 +89,10 @@ async function sendResetCode(toEmail, code, name = 'there') {
     </html>
   `
 
-  try {
-    const { error } = await client.emails.send({
-      from: 'GRFW Portal <onboarding@resend.dev>',
-      to:   toEmail,
-      subject: `${code} — Your GRFW Password Reset Code`,
-      html,
-    })
-
-    if (error) {
-      console.error(`  Email error: ${error.message}`)
-      return { sent: false, error: error.message }
-    }
-
-    console.log(`  Password reset code sent to ${toEmail}`)
-    return { sent: true }
-  } catch (err) {
-    console.error(`  Email send failed: ${err.message}`)
-    return { sent: false, error: err.message }
-  }
+  const result = await sendToMember({ to: toEmail, subject: `${code} — Your GRFW Password Reset Code`, html })
+  if (result.sent) console.log(`  Password reset code sent to ${toEmail} (via ${result.via})`)
+  else console.error(`  Password reset email to ${toEmail} failed: ${result.error}`)
+  return result
 }
 
 /**
@@ -132,4 +155,76 @@ async function sendContactEmail({ name, email, country, subject, message }) {
   }
 }
 
-module.exports = { sendResetCode, sendContactEmail }
+const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+
+/**
+ * Remind a member that their subscription is about to end (or has ended).
+ * kind: '3d' | '1d' | 'expired'
+ */
+async function sendSubscriptionReminder({ toEmail, name, kind, expiry, monthlyFee, subscribeUrl }) {
+  const endsOn = new Date(expiry).toLocaleString('en-ZA', {
+    timeZone: 'Africa/Johannesburg', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit',
+  })
+
+  const copy = {
+    '3d': {
+      subject: 'Your GRFW subscription ends in 3 days',
+      heading: 'Your subscription ends in 3 days',
+      body:    `Your GRFW membership is active until <strong>${endsOn}</strong>. Renew before then to keep access to your courses, jobs, mentorship and community.`,
+    },
+    '1d': {
+      subject: 'Reminder: your GRFW subscription ends tomorrow',
+      heading: 'Your subscription ends tomorrow',
+      body:    `Your GRFW membership ends on <strong>${endsOn}</strong>. After that your account will not be accessible until you renew.`,
+    },
+    expired: {
+      subject: 'Your GRFW subscription has ended',
+      heading: 'Your subscription has ended',
+      body:    `Your GRFW membership ended on <strong>${endsOn}</strong>, so your account is no longer accessible. Renew now to get your access back straight away.`,
+    },
+  }[kind]
+
+  if (!memberEmailConfigured()) {
+    console.log(`  [EMAIL] Subscription reminder (${kind}) for ${toEmail}  (set CONTACT_EMAIL_USER/PASS or RESEND_API_KEY to send real emails)`)
+    return { sent: false }
+  }
+
+  const html = `
+    <!DOCTYPE html>
+    <html>
+    <body style="font-family:Arial,sans-serif;background:#f0e8ff;padding:40px 0;margin:0">
+      <div style="max-width:520px;margin:0 auto;background:white;border-radius:24px;overflow:hidden;box-shadow:0 8px 40px rgba(74,0,170,0.15)">
+        <div style="background:linear-gradient(135deg,#1a0042,#4a00aa);padding:32px;text-align:center">
+          <h1 style="color:#d97706;font-size:22px;margin:0;letter-spacing:1px">GRFW</h1>
+          <p style="color:rgba(255,255,255,0.7);font-size:13px;margin:4px 0 0">GRFW Global Resilience Widows Foundation</p>
+        </div>
+        <div style="padding:36px 32px">
+          <h2 style="color:#4a00aa;font-size:20px;margin:0 0 16px">${copy.heading}</h2>
+          <p style="color:#374151;font-size:14px;line-height:1.7;margin:0 0 12px">Hi ${escapeHtml(name || 'there')},</p>
+          <p style="color:#374151;font-size:14px;line-height:1.7;margin:0 0 20px">${copy.body}</p>
+          <div style="background:#f5f0ff;border-radius:14px;padding:16px 20px;margin:0 0 24px;font-size:14px;color:#374151">
+            Your monthly plan: <strong style="color:#4a00aa">R${monthlyFee}</strong> for one month. Subscriptions do not renew automatically.
+          </div>
+          <div style="text-align:center;margin:0 0 24px">
+            <a href="${subscribeUrl}" style="display:inline-block;background:#d97706;color:white;text-decoration:none;font-weight:bold;padding:14px 32px;border-radius:12px;font-size:15px">Renew my subscription</a>
+          </div>
+          <p style="color:#9ca3af;font-size:12px;line-height:1.6;margin:0">
+            If the button doesn't work, copy this link into your browser:<br/>
+            <a href="${subscribeUrl}" style="color:#4a00aa">${subscribeUrl}</a>
+          </p>
+        </div>
+        <div style="background:#f9f7ff;padding:16px;text-align:center;border-top:1px solid #ede0ff">
+          <p style="color:#d97706;font-size:12px;margin:0">Empower • Support • Transform • Thrive</p>
+        </div>
+      </div>
+    </body>
+    </html>
+  `
+
+  const result = await sendToMember({ to: toEmail, subject: copy.subject, html })
+  if (result.sent) console.log(`  Subscription reminder (${kind}) sent to ${toEmail} (via ${result.via})`)
+  else console.error(`  Reminder email (${kind}) to ${toEmail} failed: ${result.error}`)
+  return result
+}
+
+module.exports = { sendResetCode, sendContactEmail, sendSubscriptionReminder }
